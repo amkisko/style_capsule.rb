@@ -1,6 +1,6 @@
 # style_capsule
 
-[![Gem Version](https://badge.fury.io/rb/style_capsule.svg?v=2.0.4)](https://badge.fury.io/rb/style_capsule) [![Test Status](https://github.com/amkisko/style_capsule.rb/actions/workflows/test.yml/badge.svg)](https://github.com/amkisko/style_capsule.rb/actions/workflows/test.yml) [![codecov](https://codecov.io/gh/amkisko/style_capsule.rb/graph/badge.svg?token=2U6NXJOVVM)](https://app.codecov.io/github/amkisko/style_capsule.rb)
+[![Gem Version](https://badge.fury.io/rb/style_capsule.svg?v=2.0.5)](https://badge.fury.io/rb/style_capsule) [![Test Status](https://github.com/amkisko/style_capsule.rb/actions/workflows/test.yml/badge.svg)](https://github.com/amkisko/style_capsule.rb/actions/workflows/test.yml) [![codecov](https://codecov.io/gh/amkisko/style_capsule.rb/graph/badge.svg?token=2U6NXJOVVM)](https://app.codecov.io/github/amkisko/style_capsule.rb)
 
 CSS scoping for Ruby components. Attribute selectors encapsulate styles for Phlex, ViewComponent, and ERB so rules stay inside the component wrapper. Works with Rails and standalone in other Ruby frameworks (Sinatra, Hanami, and similar) or plain Ruby. Cache strategies: none, time-based, custom proc, and file-based.
 
@@ -258,7 +258,11 @@ By default, `StyleCapsule::HeadInjectionMiddleware` appends pending request-scop
 config.style_capsule.head_injection_middleware = false
 ```
 
-The middleware only rewrites bufferable bodies (Rack bodies that respond to `to_ary`). Chunked HTML with a bufferable body is injected, then returned with `Content-Length` and without `Transfer-Encoding`. Non-bufferable streaming bodies (ActionController::Live, SSE, and similar) are left alone; disable the middleware and inject manually with `StyleCapsule::StylesheetRegistry.inject_pending_head_stylesheets` if needed. The middleware does not buffer when no pending request-scoped stylesheets remain. When it does rewrite, it holds the full 2xx HTML body in memory.
+The middleware rewrites eligible 2xx HTML responses with pending styles and a Rack body that supports `to_ary`. It skips HEAD, 204, 205, 206, partial hijacks, partial or encoded representations and responses marked `no-transform`. A rewrite replaces the byte length and drops transfer encoding, validators and digests for the old body.
+
+Rack conversion can materialize the entire response. For large bodies, StyleCapsule locates `</head>` and reuses untouched chunks where possible. An ambiguous prefix can still require joining all chunks. There is no hard size limit. Use an explicit closing `</head>`. The scanner skips ordinary comments, quoted attributes and script, style, title and textarea text. It does not implement browser error recovery.
+
+Streaming bodies pass through unchanged. When the server supplies `rack.response_finished`, the middleware clears the stream's request registrations at completion, including cancellation. Without that hook, the host must clear request state after streaming. For manual buffering, disable the middleware and call `StyleCapsule::StylesheetRegistry.inject_pending_head_stylesheets` before sending the HTML.
 
 ## Caching Strategies
 
@@ -279,16 +283,20 @@ style_capsule cache_strategy: :time, cache_ttl: 1.hour  # Using ActiveSupport::D
 style_capsule cache_strategy: :time, cache_ttl: 3600  # Cache for 1 hour
 ```
 
+A time entry expires at its deadline. Set a positive TTL to reuse it. Omitting the TTL or setting it to zero makes it expire immediately.
+
 ### Custom Proc Caching
 
 ```ruby
-style_capsule cache_strategy: ->(css, capsule_id, namespace) {
-  cache_key = "css_#{capsule_id}_#{namespace}"
+style_capsule cache_strategy: ->(css, _capsule_id, _namespace) {
+  cache_key = css
   should_cache = css.length > 100
   expires_at = Time.now + 1800
   [cache_key, should_cache, expires_at]
 }
 ```
+
+The Proc receives scoped CSS, the capsule ID and the normalized namespace. Its key separates variants within the component, capsule and namespace. Use a stable key that distinguishes every variant you want to keep separate. Returning false for `should_cache` bypasses both lookup and storage. A stored entry expires when the clock reaches `expires_at`. A nil deadline allows reuse until eviction or clearing.
 
 Note: `cache_strategy` accepts Symbol (`:time`), String (`"time"`), or Proc. Strings are automatically converted to symbols.
 
@@ -323,7 +331,9 @@ StyleCapsule::CssFileWriter.configure(
 )
 ```
 
-Fallback Directory: When the primary output directory is not writable (for example a read-only app tree in a container), writes go under a per-user directory in `Dir.tmpdir`. If that write also fails, rendering uses inline CSS.
+Use a dedicated output directory. Clearing removes CSS files in that directory. Each file lookup checks that the current filename still points to a file. The next registration can recreate a missing file. Rebuild precompiled assets after changing class styles because presence alone does not establish freshness.
+
+Writes publish a complete file by renaming it within the destination directory. When the primary directory is read-only, the writer tries a per-user directory in `Dir.tmpdir`. Rendering uses inline CSS whether that fallback write succeeds or fails.
 
 Precompilation:
 
@@ -449,6 +459,7 @@ Usage:
 - Regular selectors: `.section`, `#header`, `div.container`
 - Pseudo-classes and pseudo-elements: `.button:hover`, `.item::before`
 - Multiple selectors: `.a, .b, .c { color: red; }`
+- Quoted commas and functional selectors such as `[title="a,b"]` and `:is(.a, .b)` stay within one branch. An existing capsule attribute exempts only its own top-level branch.
 - Component-scoped selectors: `:host`, `:host(.active)`, `:host-context(.theme-dark)`
 - Media queries: `@media (max-width: 768px) { ... }`
 

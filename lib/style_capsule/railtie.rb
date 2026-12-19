@@ -38,16 +38,14 @@ module StyleCapsule
           # Use Rails-friendly class registry instead of ObjectSpace iteration
           # This avoids issues with gems that override Class#name (e.g., Faker)
           StyleCapsule::ClassRegistry.each do |klass|
-            # Clear CSS cache if the class has this method
-            if klass.method_defined?(:clear_css_cache, false) || klass.private_method_defined?(:clear_css_cache)
-              klass.clear_css_cache
-            end
+            klass.clear_css_cache if klass.respond_to?(:clear_css_cache)
           rescue
             # Skip classes that cause errors (unloaded classes, etc.)
             next
           end
 
           # Clear stylesheet manifest to allow re-registration during code reload
+          StyleCapsule::StylesheetRegistry.clear_inline_cache
           StyleCapsule::StylesheetRegistry.clear_manifest
         end
       end

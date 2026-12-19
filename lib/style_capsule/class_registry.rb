@@ -23,8 +23,8 @@ module StyleCapsule
   #   # Clear registry (useful in development when classes are reloaded)
   #   StyleCapsule::ClassRegistry.clear
   class ClassRegistry
-    # Use Set for O(1) lookups instead of O(n) with Array#include?
-    @classes = Set.new
+    @classes = {} # rubocop:disable ThreadSafety/MutableClassInstanceVariable -- access serialized by @lock
+    @lock = Mutex.new
 
     class << self
       # Register a class that includes a StyleCapsule module
@@ -32,19 +32,8 @@ module StyleCapsule
       # @param klass [Class] The class to register
       # @return [void]
       def register(klass)
-        return if klass.nil?
-        return if klass.singleton_class?
-
-        # Only register classes with names (skip anonymous classes)
-        begin
-          name = klass.name
-          return if name.nil? || name.to_s.strip.empty?
-        rescue
-          # Skip classes that cause errors when calling name (e.g., ArgumentError, NoMethodError, NameError)
-          return
-        end
-
-        @classes.add(klass)
+        name = registered_name(klass)
+        @lock.synchronize { @classes[name] = klass } if name
       end
 
       # Remove a class from the registry
@@ -52,7 +41,7 @@ module StyleCapsule
       # @param klass [Class] The class to unregister
       # @return [void]
       def unregister(klass)
-        @classes.delete(klass)
+        @lock.synchronize { @classes.delete_if { |_, candidate| candidate.equal?(klass) } }
       end
 
       # Iterate over all registered classes
@@ -62,16 +51,17 @@ module StyleCapsule
       #
       # @yield [Class] Each registered class
       # @return [void]
-      def each(&block)
-        @classes.delete_if do |klass|
-          # Check if class still exists and is valid
-          klass.name.nil? || klass.singleton_class?
-        rescue
-          # Class has been unloaded or causes errors - remove from registry
-          true
-        end
+      def each
+        return enum_for(:each) unless block_given?
 
-        @classes.each(&block)
+        snapshot = @lock.synchronize { @classes.values }
+        snapshot.each do |klass|
+          if registered_name(klass)
+            yield klass
+          else
+            unregister(klass)
+          end
+        end
       end
 
       # Get all registered classes
@@ -88,7 +78,7 @@ module StyleCapsule
       #
       # @return [void]
       def clear
-        @classes.clear
+        @lock.synchronize { @classes.clear }
       end
 
       # Get the number of registered classes
@@ -96,6 +86,17 @@ module StyleCapsule
       # @return [Integer]
       def count
         each.count
+      end
+
+      private
+
+      def registered_name(klass)
+        return if klass.nil? || klass.singleton_class?
+        name = klass.name
+        name unless name.to_s.strip.empty?
+      rescue
+        # Some components override Class#name with an incompatible signature.
+        nil
       end
     end
   end

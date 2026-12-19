@@ -13,6 +13,29 @@ RSpec.describe StyleCapsule::ClassRegistry do
     described_class.clear
   end
 
+  it "keeps only the latest class after same-name reloads and late unregistration" do
+    previous = stub_const("ReloadableCard", Class.new)
+    described_class.register(previous)
+    replacement = stub_const("ReloadableCard", Class.new)
+    described_class.register(replacement)
+    expect(described_class.all).to eq([replacement])
+    described_class.unregister(previous)
+    expect(described_class.all).to eq([replacement])
+  end
+
+  it "visits classes registered by a callback on the next pass" do
+    first = stub_const("FirstCard", Class.new)
+    second = stub_const("SecondCard", Class.new)
+    described_class.register(first)
+    seen = []
+    described_class.each do |klass|
+      seen << klass
+      described_class.register(second)
+    end
+    expect(seen).to eq([first])
+    expect(described_class.all).to contain_exactly(first, second)
+  end
+
   describe ".register" do
     it "registers a class with a name" do
       klass = Class.new do

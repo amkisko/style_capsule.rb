@@ -7,23 +7,23 @@ module StyleCapsule
   # - Instance method: `def component_styles` - dynamic rendering, supports all cache strategies except :file
   # - Class method: `def self.component_styles` - static rendering, supports all cache strategies including :file
   module ComponentStylesSupport
+    # @return [String] The per-instance copy of the component's capsule ID.
+    def component_capsule
+      @component_capsule ||= (self.class.custom_capsule_id || self.class.default_capsule_id).dup
+    end
+
     # Check if component defines styles (instance or class method)
     #
     # @return [Boolean]
     def component_styles?
-      instance_styles? || class_styles?
+      !resolve_component_styles.nil?
     end
 
     # Resolve component styles (from instance or class method)
     #
     # @return [String, nil] CSS content or nil if no styles defined
     def component_styles_content
-      # Prefer instance method for dynamic rendering
-      if instance_styles?
-        component_styles
-      elsif class_styles?
-        self.class.component_styles
-      end
+      resolve_component_styles&.first
     end
 
     # Check if component uses class method styles exclusively (required for file caching)
@@ -32,7 +32,7 @@ module StyleCapsule
     #
     # @return [Boolean]
     def class_styles_only?
-      class_styles? && !instance_styles?
+      resolve_component_styles&.last == :class
     end
 
     # Check if file caching is allowed for this component
@@ -48,6 +48,19 @@ module StyleCapsule
 
     private
 
+    def scope_css(css_content)
+      capsule_id = component_capsule
+      strategy = self.class.css_scoping_strategy
+      fingerprint = Digest::SHA1.hexdigest(css_content.to_s)
+      self.class.fetch_css_cache("#{self.class.name}:#{capsule_id}:#{strategy}:#{fingerprint}") do
+        if strategy == :nesting
+          CssProcessor.scope_with_nesting(css_content, capsule_id, component_class: self.class)
+        else
+          CssProcessor.scope_selectors(css_content, capsule_id, component_class: self.class)
+        end
+      end
+    end
+
     def warn_file_cache_fallback(component_class)
       return if component_class.instance_variable_get(:@_style_capsule_file_cache_warned)
 
@@ -61,26 +74,22 @@ module StyleCapsule
            "falling back to :none for #{label}"
     end
 
-    # Check if component defines instance method styles
-    #
-    # @return [Boolean]
-    def instance_styles?
-      return false unless respond_to?(:component_styles, true)
-      styles = component_styles
-      styles && !styles.to_s.strip.empty?
+    def class_styles_content
+      self.class.component_styles
+    rescue NoMethodError
+      nil
     end
 
-    # Check if component defines class method styles
-    #
-    # @return [Boolean]
-    def class_styles?
-      return false unless self.class.respond_to?(:component_styles, false)
-      begin
-        styles = self.class.component_styles
-        styles && !styles.to_s.strip.empty?
-      rescue NoMethodError
-        false
+    def resolve_component_styles
+      if respond_to?(:component_styles, true)
+        css = component_styles
+        return [css, :instance] if css && /[^\s\0]/.match?(css.to_s)
       end
+
+      return unless self.class.respond_to?(:component_styles)
+
+      css = class_styles_content
+      [css, :class] if css && /[^\s\0]/.match?(css.to_s)
     end
   end
 end

@@ -118,7 +118,7 @@ module StyleCapsule
   require_relative "style_capsule/asset_path"
   require_relative "style_capsule/helper_scope_cache"
   require_relative "style_capsule/css_processor"
-  require_relative "style_capsule/css_file_writer"
+  autoload :CssFileWriter, File.expand_path("style_capsule/css_file_writer", __dir__)
   require_relative "style_capsule/stylesheet_registry"
   require_relative "style_capsule/class_registry"
   require_relative "style_capsule/component_styles_support"

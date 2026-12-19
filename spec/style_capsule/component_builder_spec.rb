@@ -29,11 +29,24 @@ RSpec.describe StyleCapsule::ComponentBuilder do
     end
   end
 
-  describe ".view_component_available?" do
-    it "can be stubbed to return false" do
-      allow(described_class).to receive(:view_component_available?).and_return(false)
-      expect(described_class.view_component_available?).to be false
-    end
+  it "precompiles a named ViewComponent and resolves it after the writer is reconfigured" do
+    skip "ViewComponent not available" unless defined?(::ViewComponent::Base)
+
+    card = stub_const("BuildableCard", Class.new(::ViewComponent::Base))
+    card.include(StyleCapsule::ViewComponent)
+    card.style_capsule cache_strategy: :file
+    card.capsule_id "card"
+    card.define_singleton_method(:component_styles) { ".title{color:blue}" }
+
+    described_class.build_all
+    path = test_output_dir.join("capsule-card.css")
+    expect(path).to exist
+    expect(path.read).to include('[data-capsule="card"] .title{color:blue}')
+    StyleCapsule::CssFileWriter.configure(output_dir: test_output_dir)
+    logical = StyleCapsule::CssFileWriter.file_path_for(component_class: card, capsule_id: "card")
+    expect(logical).to eq("capsule-card")
+  ensure
+    StyleCapsule::ClassRegistry.unregister(card) if card
   end
 
   describe ".find_phlex_components" do

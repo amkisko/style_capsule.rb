@@ -238,6 +238,61 @@ RSpec.describe "StyleCapsule Phlex Integration", type: :integration do
     end
   end
 
+  it "uses the same dynamic CSS for the wrapper decision and its head output" do
+    registry = StyleCapsule::StylesheetRegistry
+    registry.clear
+    component = Class.new(base_component_class) do
+      include StyleCapsule::Component
+
+      capsule_id "badge"
+      style_capsule head_rendering: true
+
+      def component_styles
+        @colors ||= %w[red green blue]
+        ".badge { color: #{@colors.shift} }"
+      end
+
+      def view_template
+        span { "badge" }
+      end
+    end
+    component.new.call
+    expect(registry.render_head_stylesheets).to include("color: red")
+  ensure
+    registry&.clear
+  end
+
+  it "renders the current variant when the Proc key changes between head renders" do
+    registry = StyleCapsule::StylesheetRegistry
+    registry.clear
+    registry.clear_inline_cache
+    component = Class.new(base_component_class) do
+      include StyleCapsule::Component
+
+      capsule_id "badge"
+      style_capsule cache_strategy: ->(css, _id, _ns) { [css, true, nil] }
+
+      attr_accessor :color
+
+      def component_styles
+        ".badge { color: #{color} }"
+      end
+
+      def view_template
+        span { "badge" }
+      end
+    end
+    %w[red blue].each do |color|
+      instance = component.new
+      instance.color = color
+      instance.call
+      expect(registry.render_head_stylesheets).to include("color: #{color}")
+    end
+  ensure
+    registry&.clear_inline_cache
+    registry&.clear
+  end
+
   describe "Component with file-based cache strategy" do
     let(:component_class) do
       klass = Class.new(base_component_class)

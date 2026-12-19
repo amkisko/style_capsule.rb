@@ -402,23 +402,9 @@ RSpec.describe StyleCapsule::StylesheetRegistry do
       expect(result).to be_nil
     end
 
-    it "handles cache_ttl that doesn't respond to to_i" do
-      cache_key = "test_key"
-      # Use a cache_ttl that doesn't respond to to_i (like nil)
-      described_class.cache_inline_css(
-        cache_key,
-        ".test { color: red; }",
-        cache_strategy: :time,
-        cache_ttl: nil
-      )
-
-      result = described_class.cached_inline(
-        cache_key,
-        cache_strategy: :time,
-        cache_ttl: nil
-      )
-
-      expect(result).to eq(".test { color: red; }")
+    it "does not reuse a time entry without a TTL" do
+      described_class.cache_inline_css("test", ".test{}", cache_strategy: :time, cache_ttl: nil)
+      expect(described_class.cached_inline("test", cache_strategy: :time)).to be_nil
     end
   end
 
@@ -498,42 +484,25 @@ RSpec.describe StyleCapsule::StylesheetRegistry do
     end
   end
 
-  describe ".render_inline_stylesheet" do
-    it "uses content_tag when view_context available" do
-      view_context = double("ViewContext")
-      css = ".test { color: red; }"
-      stylesheet = {css_content: css}
-      result = described_class.send(:render_inline_stylesheet, stylesheet, view_context)
-      # Implementation constructs HTML directly, not using content_tag
-      expect(result).to include('<style type="text/css">')
-      expect(result).to include(css)
-      expect(result).to include("</style>")
+  it "preserves the order and contents of inline tags in both head paths" do
+    tags = %(<style type="text/css">.a{}</style>\n<style type="text/css">.b{}</style>)
+    2.times do |index|
+      described_class.register_inline(".a{}")
+      described_class.register_inline(".b{}")
+      if index.zero?
+        expect(described_class.render_head_stylesheets).to eq(tags)
+      else
+        expect(described_class.inject_pending_head_stylesheets("<head></head>")).to eq("<head>#{tags}\n</head>")
+      end
     end
+  end
 
-    it "falls back to HTML when view_context not available" do
-      css = ".test { color: red; }"
-      stylesheet = {css_content: css}
-      result = described_class.send(:render_inline_stylesheet, stylesheet, nil)
-      expect(result).to include('<style type="text/css">')
-      expect(result).to include(css)
-    end
-
-    it "falls back when view_context doesn't respond to content_tag" do
-      view_context = double("ViewContext")
-      allow(view_context).to receive(:respond_to?).with(:content_tag).and_return(false)
-      css = ".test { color: red; }"
-      stylesheet = {css_content: css}
-      result = described_class.send(:render_inline_stylesheet, stylesheet, view_context)
-      expect(result).to include('<style type="text/css">')
-      expect(result).to include(css)
-    end
-
-    it "rejects inline CSS that would close the style tag" do
-      stylesheet = {css_content: ".x { color: red; } </style><script>alert(1)</script>"}
-      expect {
-        described_class.send(:render_inline_stylesheet, stylesheet, nil)
-      }.to raise_error(ArgumentError, /style element closer/)
-    end
+  it "retains pending registrations if either rendering path refuses unsafe inline content" do
+    described_class.register_inline(".safe{}")
+    described_class.register_inline(".bad{} </style>")
+    expect { described_class.render_head_stylesheets }.to raise_error(ArgumentError, /style element closer/)
+    expect { described_class.inject_pending_head_stylesheets("<head></head>") }.to raise_error(ArgumentError, /style element closer/)
+    expect(described_class.pending_head_stylesheets?).to be(true)
   end
 
   describe ".register_inline with file strategy and existing file" do

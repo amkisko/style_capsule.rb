@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "cgi"
+require_relative "markup_scanner"
 require_relative "instrumentation"
 require_relative "asset_path"
 require_relative "css_processor"
@@ -96,7 +97,10 @@ module StyleCapsule
 
     # Request-scoped storage for inline CSS and render-time file registrations
     # Only define attribute if we're inheriting from CurrentAttributes
-    if defined?(ActiveSupport::CurrentAttributes) && self < ActiveSupport::CurrentAttributes
+    USES_CURRENT_ATTRIBUTES = superclass != Object
+    private_constant :USES_CURRENT_ATTRIBUTES
+
+    if USES_CURRENT_ATTRIBUTES
       attribute :inline_stylesheets
       attribute :request_file_stylesheets
     end
@@ -106,7 +110,7 @@ module StyleCapsule
 
       # Get current time (ActiveSupport::Time.current or Time.now fallback)
       def current_time
-        if defined?(Time) && Time.respond_to?(:current)
+        if defined?(ActiveSupport::IsolatedExecutionState) && Time.respond_to?(:current)
           Time.current
         else
           # rubocop:disable Rails/TimeZone
@@ -119,7 +123,7 @@ module StyleCapsule
       # Check if we're using ActiveSupport::CurrentAttributes
       # This method can be stubbed in tests to test fallback paths
       def using_current_attributes?
-        defined?(ActiveSupport::CurrentAttributes) && self < ActiveSupport::CurrentAttributes
+        USES_CURRENT_ATTRIBUTES
       end
 
       # Get inline stylesheets (CurrentAttributes, thread-local, or experimental Fiber store)
@@ -203,10 +207,10 @@ module StyleCapsule
     def self.normalize_namespace(namespace)
       return DEFAULT_NAMESPACE if namespace.nil?
 
-      s = namespace.to_s
-      return DEFAULT_NAMESPACE if s.strip.empty?
+      name = namespace.is_a?(Symbol) ? namespace.name : namespace.to_s
+      return DEFAULT_NAMESPACE unless name.match?(/[^\s\0]/)
 
-      s.to_sym
+      name.to_sym
     end
 
     # Register a stylesheet file path during rendering (request-scoped).
@@ -222,7 +226,17 @@ module StyleCapsule
     # @param options [Hash] Options for stylesheet_link_tag
     # @return [void]
     def self.register(file_path, namespace: nil, **options)
-      register_request_file(file_path, namespace: namespace, **options)
+      ns = normalize_namespace(namespace)
+      path = AssetPath.validate_logical_path!(file_path).freeze
+
+      Instrumentation.instrument_registration(
+        namespace: ns,
+        file_path: path,
+        inline_size: nil,
+        cache_strategy: :none
+      ) do
+        (request_file_stylesheets[ns] ||= {})[path] = {file_path: path, options: options}
+      end
     end
 
     # Register a stylesheet file path eagerly (process-wide manifest).
@@ -236,7 +250,7 @@ module StyleCapsule
     # @return [void]
     def self.register_eager(file_path, namespace: nil, **options)
       ns = normalize_namespace(namespace)
-      path = AssetPath.validate_logical_path!(file_path)
+      path = AssetPath.validate_logical_path!(file_path).freeze
 
       Instrumentation.instrument_registration(
         namespace: ns,
@@ -250,22 +264,6 @@ module StyleCapsule
         end
       end
     end
-
-    # @api private
-    def self.register_request_file(file_path, namespace: nil, **options)
-      ns = normalize_namespace(namespace)
-      path = AssetPath.validate_logical_path!(file_path)
-
-      Instrumentation.instrument_registration(
-        namespace: ns,
-        file_path: path,
-        inline_size: nil,
-        cache_strategy: :none
-      ) do
-        (request_file_stylesheets[ns] ||= {})[path] = {file_path: path, options: options}
-      end
-    end
-    private_class_method :register_request_file
 
     # Register inline CSS for head rendering
     #
@@ -325,13 +323,11 @@ module StyleCapsule
         end
       end
 
-      # Check cache if strategy is enabled
-      cached_css = nil
-      if cache_strategy != :none && cache_key && cache_strategy != :file
-        cached_css = cached_inline(cache_key, cache_strategy: cache_strategy, cache_ttl: cache_ttl, cache_proc: cache_proc, css_content: css_content, capsule_id: capsule_id, namespace: ns)
+      key = cache_key if cache_strategy == :time
+      if cache_strategy == :proc && cache_key
+        key, expires_at = proc_policy(cache_key, cache_proc, css_content, capsule_id, ns)
       end
-
-      # Use cached CSS if available, otherwise use provided CSS
+      cached_css = read_inline(key) if key
       final_css = cached_css || css_content
 
       Instrumentation.instrument_registration(
@@ -347,9 +343,9 @@ module StyleCapsule
         }
       end
 
-      # Cache the CSS if strategy is enabled and not already cached
-      if cache_strategy != :none && cache_key && !cached_css && cache_strategy != :file
-        cache_inline_css(cache_key, css_content, cache_strategy: cache_strategy, cache_ttl: cache_ttl, cache_proc: cache_proc, capsule_id: capsule_id, namespace: ns)
+      if key && !cached_css
+        expires_at = time_deadline(cache_ttl) if cache_strategy == :time
+        store_inline(key, css_content, expires_at)
       end
     end
     # rubocop:enable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity
@@ -368,26 +364,10 @@ module StyleCapsule
     # @param namespace [Symbol] Namespace (for proc strategy)
     # @return [String, nil] Cached CSS content or nil if not cached/expired
     def self.cached_inline(cache_key, cache_strategy:, cache_ttl: nil, cache_proc: nil, css_content: nil, capsule_id: nil, namespace: nil)
-      cached_entry = with_inline_cache do
-        cleanup_expired_cache_unlocked_if_needed
-        @inline_cache[cache_key]
+      if cache_strategy == :proc
+        cache_key, = proc_policy(cache_key, cache_proc, css_content, capsule_id, namespace)
       end
-      return nil unless cached_entry
-
-      # Check expiration based on strategy
-      case cache_strategy
-      when :time
-        return nil if cache_ttl && cached_entry[:expires_at] && current_time > cached_entry[:expires_at]
-      when :proc
-        return nil unless cache_proc
-        # Re-validation: the proc is invoked on every read with the *current* request's CSS.
-        # Return [_, true, _] from the proc to keep using the cached entry; false invalidates it.
-        # (This is closer to a conditional cache than a blind key/value store.)
-        _key, should_use, _expires = cache_proc.call(css_content, capsule_id, namespace)
-        return nil unless should_use
-      end
-
-      cached_entry[:css_content]
+      read_inline(cache_key) if cache_key
     end
 
     # Cache inline CSS with expiration
@@ -401,35 +381,57 @@ module StyleCapsule
     # @param namespace [Symbol] Namespace
     # @return [void]
     def self.cache_inline_css(cache_key, css_content, cache_strategy:, cache_ttl: nil, cache_proc: nil, capsule_id: nil, namespace: nil)
-      expires_at = nil
-
-      case cache_strategy
-      when :time
-        # Handle ActiveSupport::Duration (e.g., 1.hour) or integer seconds
-        ttl_seconds = if cache_ttl.respond_to?(:to_i)
-          cache_ttl.to_i
-        else
-          cache_ttl
-        end
-        expires_at = ttl_seconds ? current_time + ttl_seconds : nil
-      when :proc
-        if cache_proc
-          _key, _should_cache, proc_expires = cache_proc.call(css_content, capsule_id, namespace)
-          expires_at = proc_expires
-        end
+      if cache_strategy == :proc
+        cache_key, expires_at = proc_policy(cache_key, cache_proc, css_content, capsule_id, namespace)
+        return unless cache_key
+      else
+        expires_at = time_deadline(cache_ttl)
       end
+      store_inline(cache_key, css_content, expires_at)
+    end
 
+    def self.time_deadline(ttl)
+      seconds = ttl.respond_to?(:to_i) ? ttl.to_i : ttl
+      current_time + seconds if seconds
+    end
+
+    def self.proc_policy(base, callback, css, capsule_id, namespace)
+      return unless callback
+
+      ns = normalize_namespace(namespace)
+      variant, allowed, deadline = callback.call(css, capsule_id, ns)
+      return unless allowed && variant
+      return if deadline && current_time >= deadline
+
+      key = [base, ns, capsule_id, variant].map { |part| part.is_a?(String) ? -part : part }
+      [key.freeze, deadline]
+    end
+
+    def self.read_inline(key)
+      entry = with_inline_cache do
+        cleanup_expired_cache_unlocked_if_needed
+        @inline_cache[key]
+      end
+      return unless entry
+      return if entry[:expires_at] && current_time >= entry[:expires_at]
+
+      entry[:css_content]
+    end
+
+    def self.store_inline(cache_key, css_content, expires_at)
       with_inline_cache do
         unless @inline_cache.key?(cache_key)
           @inline_cache.shift while @inline_cache.size >= MAX_INLINE_CACHE_ENTRIES
         end
         @inline_cache[cache_key] = {
-          css_content: css_content,
+          css_content: -css_content,
           cached_at: current_time,
           expires_at: expires_at
         }
       end
     end
+
+    private_class_method :read_inline, :store_inline, :proc_policy, :time_deadline
 
     # Clear inline CSS cache
     #
@@ -439,6 +441,7 @@ module StyleCapsule
       with_inline_cache do
         if cache_key
           @inline_cache.delete(cache_key)
+          @inline_cache.delete_if { |key, _| key.is_a?(Array) && key.first == cache_key }
         else
           @inline_cache.clear
         end
@@ -448,7 +451,7 @@ module StyleCapsule
     # Clean up expired entries from the inline CSS cache
     #
     # Removes all cache entries that have expired (where expires_at is set and
-    # Time.current > expires_at). This prevents memory leaks in long-running processes.
+    # Time.current >= expires_at). This prevents memory leaks in long-running processes.
     #
     # This method is called automatically by cached_inline (lazy cleanup every 5 minutes),
     # but can also be called manually for explicit cleanup (e.g., from a background job
@@ -471,7 +474,7 @@ module StyleCapsule
       expired_keys = []
 
       @inline_cache.each do |cache_key, entry|
-        if entry[:expires_at] && now > entry[:expires_at]
+        if entry[:expires_at] && now >= entry[:expires_at]
           expired_keys << cache_key
         end
       end
@@ -505,7 +508,7 @@ module StyleCapsule
     #
     # @return [Hash<Symbol, Array<Hash>>] Hash of namespace => array of file registrations
     def self.manifest_files
-      @manifest.transform_values { |h| h.values }
+      with_manifest { @manifest.transform_values(&:values) }
     end
 
     # Get all registered inline stylesheets for current request (organized by namespace)
@@ -540,7 +543,8 @@ module StyleCapsule
     #
     # @return [Boolean]
     def self.pending_head_stylesheets?
-      !pending_request_stylesheets.empty?
+      request_file_stylesheets.any? { |_, entries| !entries.empty? } ||
+        request_inline_stylesheets.any? { |_, entries| !entries.empty? }
     end
 
     # Clear request-scoped inline CSS and render-time file registrations (does not clear process-wide manifest)
@@ -549,8 +553,11 @@ module StyleCapsule
     # @return [void]
     def self.clear(namespace: nil)
       if namespace.nil?
-        self.inline_stylesheets = {}
-        self.request_file_stylesheets = {}
+        store = use_execution_state_store? ? self : instance
+        return unless store
+
+        store.inline_stylesheets = nil
+        store.request_file_stylesheets = nil
       else
         ns = normalize_namespace(namespace)
         inline_registry = inline_stylesheets
@@ -595,29 +602,34 @@ module StyleCapsule
     # @param namespace [Symbol, String, nil] Optional namespace to render (nil/blank renders all namespaces)
     # @return [String] HTML-safe string with stylesheet tags
     def self.render_stylesheet_entries(stylesheets, view_context)
-      buf = +""
-      stylesheets.each_with_index do |stylesheet, i|
-        buf << "\n" if i.positive?
-        piece =
-          if stylesheet[:type] == :inline
-            render_inline_stylesheet(stylesheet, view_context)
-          else
-            render_file_stylesheet(stylesheet, view_context)
-          end
-        buf << piece.to_s
-      end
-      safe_string(buf)
+      safe_string(stylesheet_markup(stylesheets, view_context))
     end
+
+    def self.stylesheet_markup(stylesheets, view_context)
+      output = +""
+      stylesheets.each do |stylesheet|
+        output << "\n" unless output.empty?
+        if stylesheet[:type] == :inline
+          css = stylesheet[:css_content]
+          CssProcessor.reject_style_element_breakout!(css)
+          output << INLINE_STYLE_OPEN << css << INLINE_STYLE_CLOSE
+        else
+          output << render_file_stylesheet(stylesheet, view_context).to_s
+        end
+      end
+      output
+    end
+    private_class_method :stylesheet_markup
 
     # rubocop:disable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity -- renders mixed inline and file registrations
     def self.render_head_stylesheets(view_context = nil, namespace: nil)
       if namespace.nil? || namespace.to_s.strip.empty?
-        request_files_snapshot = request_file_stylesheets.transform_values { |files| files.keys.dup }
+        request_files_snapshot = request_file_stylesheets.transform_values(&:dup)
         request_inline_snapshot = request_inline_stylesheets.transform_values(&:dup)
 
-        all_stylesheets = merged_file_registrations_all_namespaces
+        all_stylesheets = merged_file_registrations_all_namespaces(request_files_snapshot)
 
-        request_inline_stylesheets.each_value do |inline|
+        request_inline_snapshot.each_value do |inline|
           next if inline.empty?
 
           all_stylesheets.concat(inline)
@@ -632,7 +644,7 @@ module StyleCapsule
       else
         # Render specific namespace
         ns = normalize_namespace(namespace)
-        snapshotted_file_paths = request_file_stylesheets[ns]&.keys&.dup || []
+        snapshotted_files = request_file_stylesheets[ns]&.dup || {}
         snapshotted_inline = request_inline_stylesheets[ns]&.dup || []
         stylesheets = stylesheets_for(namespace: ns).dup
 
@@ -642,7 +654,7 @@ module StyleCapsule
 
         clear_snapshotted_request_registrations_for_namespace(
           ns,
-          file_paths: snapshotted_file_paths,
+          files: snapshotted_files,
           snapshotted_inline_stylesheets: snapshotted_inline
         )
 
@@ -660,7 +672,7 @@ module StyleCapsule
     def self.any?(namespace: nil)
       if namespace.nil?
         # Check process-wide manifest
-        has_files = !@manifest.empty? && @manifest.values.any? { |files| !files.empty? }
+        has_files = with_manifest { !@manifest.empty? }
         # Check request-scoped file paths
         request_files = request_file_stylesheets
         has_request_files = !request_files.empty? && request_files.values.any? { |files| !files.empty? }
@@ -671,7 +683,7 @@ module StyleCapsule
       else
         ns = normalize_namespace(namespace)
         # Check process-wide manifest
-        has_files = @manifest[ns] && !@manifest[ns].empty?
+        has_files = with_manifest { @manifest.key?(ns) }
         # Check request-scoped file paths
         has_request_files = request_file_stylesheets[ns] && !request_file_stylesheets[ns].empty?
         # Check request-scoped inline CSS
@@ -683,10 +695,10 @@ module StyleCapsule
 
     # @api private
     def self.clear_snapshotted_request_registrations(files_snapshot, inline_snapshot)
-      files_snapshot.each do |ns, file_paths|
+      files_snapshot.each do |ns, files|
         clear_snapshotted_request_registrations_for_namespace(
           ns,
-          file_paths: file_paths,
+          files: files,
           snapshotted_inline_stylesheets: inline_snapshot[ns] || []
         )
       end
@@ -696,7 +708,7 @@ module StyleCapsule
 
         clear_snapshotted_request_registrations_for_namespace(
           ns,
-          file_paths: [],
+          files: {},
           snapshotted_inline_stylesheets: snapshotted_inline_stylesheets
         )
       end
@@ -704,12 +716,14 @@ module StyleCapsule
 
     # @api private
     # rubocop:disable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity -- clears snapshotted request registries per namespace
-    def self.clear_snapshotted_request_registrations_for_namespace(namespace, file_paths:, snapshotted_inline_stylesheets:)
+    def self.clear_snapshotted_request_registrations_for_namespace(namespace, files:, snapshotted_inline_stylesheets:)
       ns = normalize_namespace(namespace)
 
-      if file_paths.any?
+      if files.any?
         file_registry = request_file_stylesheets
-        file_paths.each { |path| file_registry[ns]&.delete(path) }
+        files.each do |path, entry|
+          file_registry[ns].delete(path) if file_registry[ns]&.[](path).equal?(entry)
+        end
         file_registry.delete(ns) if file_registry[ns] && file_registry[ns].empty?
         self.request_file_stylesheets = file_registry
       end
@@ -718,14 +732,14 @@ module StyleCapsule
 
       inline_registry = inline_stylesheets
       current_inline = inline_registry[ns] || []
-      remaining_inline = current_inline.reject do |entry|
-        snapshotted_inline_stylesheets.any? { |snapshot_entry| snapshot_entry.equal?(entry) || snapshot_entry == entry }
-      end
+      # Registrations only append. A clear or nested render replaces the whole prefix.
+      return unless current_inline.first.equal?(snapshotted_inline_stylesheets.first)
 
-      if remaining_inline.empty?
+      count = snapshotted_inline_stylesheets.size
+      if current_inline.size == count
         inline_registry.delete(ns)
       else
-        inline_registry[ns] = remaining_inline
+        inline_registry[ns] = current_inline.drop(count)
       end
 
       self.inline_stylesheets = inline_registry
@@ -741,89 +755,73 @@ module StyleCapsule
     # @param view_context [ActionView::Base, nil] View context for +stylesheet_link_tag+
     # @return [String] HTML with pending stylesheet tags injected, or the original HTML
     def self.inject_pending_head_stylesheets(html, view_context = nil)
-      pending_stylesheets = pending_request_stylesheets
-      return html if pending_stylesheets.empty?
+      pending = pending_request_stylesheets
+      return html if pending.empty?
 
-      closing_head_index = html.match(%r{</head>}i)&.begin(0)
-      unless closing_head_index
-        clear
-        return html
+      copy = String.new(html)
+      inject_head_stylesheets!(copy, view_context, pending) ? copy : html
+    end
+
+    # @api private
+    def self.inject_head_stylesheets!(html, view_context, pending)
+      boundary = MarkupScanner.head_boundary(html)
+      tags = head_tags(pending, view_context) if boundary
+      changed = tags && !tags.empty?
+      if changed
+        tags.force_encoding(Encoding::BINARY) if html.encoding == Encoding::BINARY
+        html.bytesplice(boundary, 0, tags)
       end
-
-      tags = render_stylesheet_tags(pending_stylesheets, view_context)
-      if tags.empty?
-        clear
-        return html
-      end
-
-      injected = html.dup
-      injected.insert(closing_head_index, "#{tags}\n")
       clear
-      injected
+      changed
+    end
+
+    # @api private
+    def self.head_tags(pending, view_context)
+      tags = stylesheet_markup(pending, view_context)
+      tags << "\n" unless tags.empty?
+      tags
     end
 
     # @api private
     def self.merged_file_registrations_for_namespace(namespace)
-      merge_file_registrations(@manifest[namespace], request_file_stylesheets[namespace])
+      eager = with_manifest { @manifest[namespace]&.dup } || {}
+      eager.update(request_file_stylesheets[namespace] || {}).values
     end
 
-    # @api private
-    def self.merged_file_registrations_all_namespaces
-      merged = {}
-
-      @manifest.each do |ns, files|
-        files.each_value do |entry|
-          merged[[ns, entry[:file_path]]] = entry
-        end
+    # Request-only paths follow all eager paths, including those in later namespaces.
+    def self.merged_file_registrations_all_namespaces(requests)
+      eager = with_manifest { @manifest.transform_values(&:dup) }
+      result = []
+      eager.each do |namespace, files|
+        replacements = requests[namespace]
+        files.each { |path, entry| result << (replacements&.fetch(path, entry) || entry) }
       end
-
-      request_file_stylesheets.each do |ns, files|
-        files.each_value do |entry|
-          merged[[ns, entry[:file_path]]] = entry
-        end
+      requests.each do |namespace, files|
+        existing = eager[namespace]
+        files.each { |path, entry| result << entry unless existing&.key?(path) }
       end
-
-      merged.values
-    end
-
-    # @api private
-    def self.merge_file_registrations(eager_files, request_files)
-      merged = {}
-      eager_files&.each_value { |entry| merged[entry[:file_path]] = entry }
-      request_files&.each_value { |entry| merged[entry[:file_path]] = entry }
-      merged.values
+      result
     end
 
     # @api private
     def self.pending_request_stylesheets
       stylesheets = []
+      store = use_execution_state_store? ? self : instance
+      return stylesheets unless store
 
-      request_file_stylesheets.each_value do |files|
+      store.request_file_stylesheets&.each_value do |files|
         stylesheets.concat(files.values)
       end
 
-      request_inline_stylesheets.each_value do |inline_styles|
+      store.inline_stylesheets&.each_value do |inline_styles|
         stylesheets.concat(inline_styles)
       end
 
       stylesheets
     end
 
-    # @api private
-    def self.render_stylesheet_tags(stylesheets, view_context)
-      return safe_string("") if stylesheets.empty?
-
-      stylesheets.map do |stylesheet|
-        if stylesheet[:type] == :inline
-          render_inline_stylesheet(stylesheet, view_context)
-        else
-          render_file_stylesheet(stylesheet, view_context)
-        end
-      end.join("\n").then { |output| safe_string(output) }.to_s
-    end
-    private_class_method :pending_request_stylesheets, :render_stylesheet_tags,
-      :merged_file_registrations_for_namespace, :merged_file_registrations_all_namespaces,
-      :merge_file_registrations, :clear_snapshotted_request_registrations,
+    private_class_method :merged_file_registrations_for_namespace, :merged_file_registrations_all_namespaces,
+      :clear_snapshotted_request_registrations,
       :clear_snapshotted_request_registrations_for_namespace
 
     # Render a file-based stylesheet
@@ -832,29 +830,23 @@ module StyleCapsule
       options = stylesheet[:options] || {}
 
       if view_context&.respond_to?(:stylesheet_link_tag)
-        view_context.stylesheet_link_tag(file_path, **options)
+        view_context.stylesheet_link_tag(file_path.dup, **options)
       else
         # Fallback if no view context (logical path validated in .register)
-        href = "/assets/#{file_path}.css"
         tag_options = fallback_link_option_attributes(options)
-        safe_string(%(<link rel="stylesheet" href="#{href}"#{" #{tag_options}" unless tag_options.empty?}>))
+        %(<link rel="stylesheet" href="/assets/#{file_path}.css"#{" #{tag_options}" unless tag_options.empty?}>)
       end
     end
 
     def self.fallback_link_option_attributes(options)
+      return "" if options.empty?
+
       options.filter_map do |key, value|
         name = key.to_s
         next unless name.match?(FALLBACK_LINK_OPTION_NAME)
 
         %(#{name}="#{CGI.escapeHTML(value.to_s)}")
       end.join(" ")
-    end
-
-    # Render an inline stylesheet
-    def self.render_inline_stylesheet(stylesheet, _view_context)
-      css_content = stylesheet[:css_content]
-      CssProcessor.reject_style_element_breakout!(css_content)
-      safe_string(+(INLINE_STYLE_OPEN + css_content.to_s + INLINE_STYLE_CLOSE))
     end
 
     # Make string HTML-safe (compatible with Rails and non-Rails)
@@ -869,7 +861,7 @@ module StyleCapsule
       end
     end
 
-    private_class_method :render_file_stylesheet, :render_inline_stylesheet, :safe_string,
+    private_class_method :render_file_stylesheet, :safe_string,
       :fallback_link_option_attributes
   end
 end

@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "instrumentation"
+require_relative "css_scanner"
 
 module StyleCapsule
   # Shared CSS processing logic for scoping selectors with attribute selectors
@@ -49,14 +50,7 @@ module StyleCapsule
     # @return [String] CSS with scoped selectors
     # @raise [ArgumentError] If CSS content exceeds maximum size or capsule_id is invalid
     def self.scope_selectors(css_string, capsule_id, component_class: nil)
-      return css_string if css_string.nil? || css_string.strip.empty?
-
-      if css_string.bytesize > MAX_CSS_SIZE
-        raise ArgumentError, "CSS content exceeds maximum size of #{MAX_CSS_SIZE} bytes (got #{css_string.bytesize} bytes)"
-      end
-
-      reject_style_element_breakout!(css_string)
-      validate_capsule_id!(capsule_id)
+      return css_string unless processable?(css_string, capsule_id)
 
       Instrumentation.instrument_css_processing(
         strategy: :selector_patching,
@@ -65,13 +59,9 @@ module StyleCapsule
         css_content: css_string
       ) do
         capsule_attr = %([data-capsule="#{capsule_id}"])
-        css_for_patch =
-          if css_string.include?("/*")
-            strip_comments(css_string.dup)
-          else
-            css_string
-          end
-        patch_selectors(css_for_patch, capsule_attr)
+        result = patch_selectors(CssScanner.without_comments(css_string), capsule_attr)
+        reject_style_element_breakout!(result)
+        result
       end
     end
 
@@ -98,14 +88,7 @@ module StyleCapsule
     # @raise [ArgumentError] If CSS content exceeds maximum size or capsule_id is invalid
     # rubocop:disable Metrics/AbcSize -- size check, breakout, instrument, then hoist and wrap
     def self.scope_with_nesting(css_string, capsule_id, component_class: nil)
-      return css_string if css_string.nil? || css_string.strip.empty?
-
-      if css_string.bytesize > MAX_CSS_SIZE
-        raise ArgumentError, "CSS content exceeds maximum size of #{MAX_CSS_SIZE} bytes (got #{css_string.bytesize} bytes)"
-      end
-
-      reject_style_element_breakout!(css_string)
-      validate_capsule_id!(capsule_id)
+      return css_string unless processable?(css_string, capsule_id)
 
       Instrumentation.instrument_css_processing(
         strategy: :nesting,
@@ -127,14 +110,16 @@ module StyleCapsule
     end
     # rubocop:enable Metrics/AbcSize
 
-    # Strip CSS comments (/* ... */) from the string
-    #
-    # @param css [String] CSS content with comments
-    # @return [String] CSS content without comments
-    def self.strip_comments(css)
-      return css unless css.include?("/*")
+    def self.processable?(css, capsule_id)
+      return false if css.nil?
+      if css.bytesize > MAX_CSS_SIZE
+        raise ArgumentError, "CSS content exceeds maximum size of #{MAX_CSS_SIZE} bytes (got #{css.bytesize} bytes)"
+      end
+      return false unless css.match?(/[^\s\0]/)
 
-      css.gsub(/\/\*.*?\*\//m, "")
+      reject_style_element_breakout!(css)
+      validate_capsule_id!(capsule_id)
+      true
     end
 
     # Reject CSS that would close an enclosing HTML style element
@@ -176,204 +161,83 @@ module StyleCapsule
       end
     end
 
-    # rubocop:disable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/MethodLength, Metrics/PerceivedComplexity -- walks braces and at-rules in one pass
-    def self.patch_selectors(css, capsule_attr)
+    def self.patch_selectors(css, attribute)
       output = +""
-      # Reuse one prefix string for the common `[data-capsule="..."] ` case to avoid
-      # repeated interpolation when thousands of selectors are comma-split.
-      scoped_prefix = "#{capsule_attr} "
-      index = 0
-      length = css.length
-      brace_depth = 0
-      suppress_below_depth = nil
-
-      while index < length
-        while index < length
-          c = css.getbyte(index)
-          break unless c == 32 || c == 9 || c == 10 || c == 12 || c == 13
-
-          output << css[index]
-          index += 1
-        end
-        break if index >= length
-
-        if css[index] == "}"
-          output << "}"
-          index += 1
-          brace_depth -= 1
-          if !suppress_below_depth.nil? && brace_depth <= suppress_below_depth
-            suppress_below_depth = nil
+      depth = 0
+      suppressed = nil
+      CssScanner.each_part(css, CssScanner::RULE) do |part, token|
+        if token == "{"
+          depth += 1
+          unless suppressed
+            name = part[/\A\s*@([a-zA-Z-]+)/, 1]
+            suppressed = depth if name && NON_SCOPING_AT_RULES.include?(name.downcase)
+            part = patch_list(part, attribute) unless name
           end
-          next
+        elsif token == "}"
+          suppressed = nil if depth == suppressed
+          depth -= 1
         end
-
-        selector_start = index
-        while index < length && css[index] != "{" && css[index] != "}"
-          index += 1
-        end
-
-        selectors_raw = css[selector_start...index]
-        if index >= length || css[index] == "}"
-          output << selectors_raw
-          next
-        end
-
-        selectors_for_logic = selectors_raw.strip
-        at_name = selectors_for_logic[/\A@([a-zA-Z-]+)/, 1]&.downcase
-        entering_non_scoping = at_name && NON_SCOPING_AT_RULES.include?(at_name) && suppress_below_depth.nil?
-
-        skip_scoping = !suppress_below_depth.nil? ||
-          selectors_for_logic.start_with?("@") ||
-          selectors_for_logic.include?("[data-capsule=") ||
-          selectors_for_logic.empty?
-
-        if skip_scoping
-          output << selectors_raw
-          if entering_non_scoping
-            suppress_below_depth = brace_depth
-          end
-        else
-          selectors_stripped = selectors_for_logic
-          leading = selectors_raw[/\A\s*/]
-          trailing = selectors_raw[/\s*\z/]
-
-          if !selectors_stripped.include?(",")
-            sel = selectors_stripped
-            if sel.empty?
-              output << selectors_raw
-            elsif sel.start_with?(":host")
-              patched = sel
-                .gsub(/^:host-context\(([^)]+)\)/, "#{capsule_attr} \\1")
-                .gsub(/^:host\(([^)]+)\)/, "#{capsule_attr}\\1")
-                .gsub(/^:host\b/, capsule_attr)
-              output << "#{leading}#{patched}#{trailing}"
-            else
-              output << "#{leading}#{scoped_prefix}#{sel}#{trailing}"
-            end
-          else
-            piece_ary = selectors_stripped.split(",", -1)
-            scoped_selectors = piece_ary.map do |selector|
-              selector = selector.strip
-              next selector if selector.empty?
-
-              if selector.start_with?(":host")
-                selector
-                  .gsub(/^:host-context\(([^)]+)\)/, "#{capsule_attr} \\1")
-                  .gsub(/^:host\(([^)]+)\)/, "#{capsule_attr}\\1")
-                  .gsub(/^:host\b/, capsule_attr)
-              else
-                scoped_prefix + selector
-              end
-            end.join(", ")
-
-            output << "#{leading}#{scoped_selectors}#{trailing}"
-          end
-        end
-
-        output << "{"
-        index += 1
-        brace_depth += 1
+        output << part << token
       end
-
       output
     end
-    # rubocop:enable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/MethodLength, Metrics/PerceivedComplexity
 
-    # rubocop:disable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/MethodLength, Metrics/PerceivedComplexity -- splits top-level CSS into hoistable and nestable parts
+    def self.patch_list(part, attribute)
+      body = part.strip
+      return part if body.empty?
+
+      unless body.match?(/[:\[\\("'\s]/)
+        return part.sub(body) { "#{attribute} " + body.gsub(",", ", #{attribute} ") }
+      end
+
+      branches = []
+      CssScanner.each_part(body, CssScanner::LIST) do |branch, _, scoped|
+        selector = branch.strip
+        branches << (scoped ? selector : patch_branch(selector, attribute))
+      end
+      part.sub(body) { branches.join(", ") }
+    end
+
+    def self.patch_branch(selector, attribute)
+      return selector if selector.empty?
+      return "#{attribute} #{selector}" unless selector.start_with?(":host")
+
+      selector.sub(/\A:host-context\(([^)]+)\)/, "#{attribute} \\1")
+        .sub(/\A:host\(([^)]+)\)/, "#{attribute}\\1")
+        .sub(/\A:host\b/, attribute)
+    end
+
     def self.hoist_top_level_at_rules(css)
       hoisted = []
-      nestable = +""
-      index = 0
-      length = css.length
-
-      while index < length
-        while index < length && css[index].match?(/\s/)
-          nestable << css[index]
-          index += 1
-        end
-        break if index >= length
-
-        if css[index] == "@"
-          at_name = css[index..][/\A@([a-zA-Z-]+)/, 1]&.downcase
-          if at_name && HOISTABLE_AT_RULES.include?(at_name)
-            block, index = read_top_level_at_rule(css, index)
-            hoisted << block.strip
-            next
-          end
-        end
-
-        rule, index = read_top_level_rule(css, index)
-        nestable << rule
-      end
-
-      [hoisted.join("\n"), nestable]
-    end
-    # rubocop:enable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/MethodLength, Metrics/PerceivedComplexity
-
-    # rubocop:disable Metrics/AbcSize, Metrics/MethodLength -- semicolon vs braced at-rule forms
-    def self.read_top_level_at_rule(css, index)
-      start_index = index
-      length = css.length
-
-      while index < length && css[index] != "{" && css[index] != ";"
-        index += 1
-      end
-
-      if index < length && css[index] == ";"
-        index += 1
-        return [css[start_index...index], index]
-      end
-
-      raise ArgumentError, "Unterminated at-rule in CSS" if index >= length
-
-      index = consume_braced_block(css, index)
-      [css[start_index...index], index]
-    end
-    # rubocop:enable Metrics/AbcSize, Metrics/MethodLength
-
-    def self.read_top_level_rule(css, index)
-      start_index = index
-      length = css.length
-
-      while index < length && css[index] != "{"
-        index += 1
-      end
-
-      return [css[start_index...index], index] if index >= length
-
-      index = consume_braced_block(css, index)
-      [css[start_index...index], index]
-    end
-
-    # rubocop:disable Metrics/MethodLength -- brace depth walk with unterminated guard
-    def self.consume_braced_block(css, index)
-      length = css.length
-      raise ArgumentError, "Expected opening brace in CSS" unless css[index] == "{"
-
+      nestable = +"" if css.include?("@")
+      rule = +""
       depth = 0
-      while index < length
-        case css[index]
-        when "{"
-          depth += 1
-        when "}"
-          depth -= 1
-          index += 1
-          return index if depth.zero?
+      CssScanner.each_part(css, CssScanner::RULE) do |part, token|
+        depth += 1 if token == "{"
+        depth -= 1 if token == "}"
+        raise ArgumentError, "Unexpected closing CSS brace" if depth.negative?
+        next unless nestable
 
-          next
+        rule << part << token
+        next unless depth.zero? && !rule.empty?
+
+        name = CssScanner.without_comments(rule)[/\A\s*@([a-zA-Z-]+)/, 1]
+        if name && HOISTABLE_AT_RULES.include?(name.downcase)
+          raise ArgumentError, "Unterminated at-rule in CSS" if token.empty?
+
+          hoisted << rule.strip
         else
-          # Non-brace characters stay inside the current block.
+          nestable << rule
         end
-        index += 1
+        rule = +""
       end
+      raise ArgumentError, "Unterminated CSS block" unless depth.zero?
 
-      raise ArgumentError, "Unterminated CSS block"
+      [hoisted.join("\n"), nestable || css]
     end
-    # rubocop:enable Metrics/MethodLength
 
-    private_class_method :strip_comments, :validate_capsule_id!, :patch_selectors,
-      :hoist_top_level_at_rules, :read_top_level_at_rule, :read_top_level_rule,
-      :consume_braced_block
+    private_class_method :processable?, :patch_branch, :patch_list, :validate_capsule_id!, :patch_selectors,
+      :hoist_top_level_at_rules
   end
   # rubocop:enable Metrics/ModuleLength
 end

@@ -280,8 +280,7 @@ RSpec.describe StyleCapsule::CssFileWriter do
       end
 
       it "instruments write failures for non-permission errors" do
-        # Stub File.write to raise a non-permission error
-        allow(File).to receive(:write).and_raise(Errno::ENOSPC, "No space left on device")
+        allow(File).to receive(:rename).and_raise(Errno::ENOSPC, "No space left on device")
 
         # Subscribe to the write_failure event
         events = []

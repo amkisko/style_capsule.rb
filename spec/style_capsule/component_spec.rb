@@ -822,7 +822,7 @@ RSpec.describe StyleCapsule::Component do
 
       component = component_class_error.new
       # Should handle the error gracefully
-      expect(component.send(:class_styles?)).to be false
+      expect(component.component_styles?).to be(false)
     end
 
     context "with file caching" do

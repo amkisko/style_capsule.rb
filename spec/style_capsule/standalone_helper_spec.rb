@@ -11,6 +11,28 @@ RSpec.describe StyleCapsule::StandaloneHelper do
 
   let(:helper) { helper_class.new }
 
+  it "extracts complete style elements without changing literal markup or an incomplete tail" do
+    css = ".real{color:blue}"
+    inert = "<style>.sample{}</style>"
+    fragments = [
+      "<!--#{inert}-->", "<script>let s = '#{inert}'</script>", "<textarea>#{inert}</textarea>",
+      "<title>#{inert}</title>", %(<p title="#{inert}">Ää</p>), "<style-guide>text</style-guide>"
+    ]
+    openings = ["<style>", '<STYLE data-label="a>b">']
+    fragments.product(openings, ["</style>", "</STYLE  >"]).each do |prefix, opening, closing|
+      tail = "<p>text</p><style>unfinished"
+      actual = helper.style_capsule(capsule_id: "card") { prefix + opening + css + closing + tail }
+      expected = helper.style_capsule(css, capsule_id: "card") { prefix + tail }
+      expect(actual).to eq(expected), [prefix, opening, closing].inspect
+    end
+  end
+
+  it "isolates cached CSS from mutations of a previous result" do
+    css = ".fresh{color:red}"
+    helper.scope_css(css, "card").replace(".stale{}")
+    expect(helper.style_capsule(css, capsule_id: "card")).to include('[data-capsule="card"] .fresh{color:red}')
+  end
+
   describe "#generate_capsule_id" do
     it "generates a capsule ID based on caller location and CSS content" do
       css = ".section { color: red; }"

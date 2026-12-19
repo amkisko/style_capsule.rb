@@ -1,0 +1,13 @@
+{
+  "load": 192,
+  "limits": {
+    "patch_p95_us": 2464,
+    "simple_p95_us": 1809,
+    "nest_p95_us": 777,
+    "head_p95_us": 341,
+    "wall_ms": 32,
+    "cpu_ms": 31,
+    "allocations": 126327,
+    "peak_bytes": 27754496
+  }
+}

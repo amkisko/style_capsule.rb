@@ -23,6 +23,65 @@ DEBUG=1 DEVLOG_ENABLED=1 DEVLOG=1 LOGLOC=1 bundle exec rspec
 
 A focused file or line stays on `bundle exec rspec`. Coverage is Polyrun (`POLYRUN_COVERAGE=1`); `polyrun report-coverage` writes the merged report.
 
+## Executable properties
+
+The [property definitions](../docs/plans/20261219114149_executable-properties.md) describe the input domains and exceptions. These specs run in the normal suite. Extend the branch set, cache history or registry actions with the smallest failing case. Keep the expected value independent of the production parser and cache.
+
+```bash
+bundle exec rspec spec/style_capsule/{scoping_properties,inline_cache_properties,registry_transitions}_spec.rb spec/integration --format progress
+```
+
+For the optional browser comparison, set `BROWSER` to a headless Chromium executable (default `chromium`). Run `bundle exec ruby usr/scripts/check_scoping.rb` from the checkout. The command compares computed outlines against hand-scoped rules on one local page. It fails on a missing report or any mismatch.
+
+### Local pressure checks
+
+Run with the project's Ruby and ActiveSupport available. On macOS use plain `ruby` so the bundled Fiddle library is available outside the application bundle. Linux reads peak RSS from procfs. This benchmark uses local data only.
+
+```bash
+ruby benchmarks/pressure.rb --self-test
+ruby benchmarks/pressure.rb --measure 48
+SAMPLES=7 ruby benchmarks/pressure.rb --gate 192 benchmarks/pressure_limits.json
+```
+
+The reference limits are specific to the [recorded machine and workload](../docs/issues/20261219114421_executable-properties-pressure.md). For another machine, calibrate first. From the baseline checkout run `SAMPLES=7 ruby benchmarks/pressure.rb --propose 192 > tmp/candidate.json`. Review the proposal and use that same file with `--gate` on the change. Never replace a baseline with the result under test. A nonzero exit indicates a failed check or an invalid run.
+
+One load unit adds one UTF-8 rule for patching and nesting, one eight-selector ASCII rule and one inline registration. Each sample runs in a fresh process, warms each stage once and measures ten batches. Stage order reverses on alternate samples. The nearest-rank p95 is the slowest of ten stage measurements. Wall time, CPU and allocation counts cover all ten batches together. RSS is the process lifetime peak. Use an odd sample count of at least three. Proposals use each series' median times 1.15 rounded up. The gate compares medians. A hardening episode requires at least ten change and proof cycles.
+
+### Delivery and reload checks
+
+The [delivery audit](../docs/issues/20261219120131_delivery-and-reload-pressure.md) records the inputs, failures, iterations and raw samples. Reproduce the behavioral checks and local gate with the project Ruby and Phlex installed.
+
+```bash
+bundle exec rspec spec/style_capsule/{response_lifecycle,cache_lifecycle,class_registry,component_builder,css_file_writer,css_file_writer_fallback,standalone_helper,registry_transitions,scoping_properties}_spec.rb spec/integration --format progress
+SCENARIO=delivery ruby benchmarks/pressure.rb --self-test
+SCENARIO=delivery ruby benchmarks/pressure.rb --measure 48
+SAMPLES=15 SCENARIO=delivery ruby benchmarks/pressure.rb --gate 192 benchmarks/delivery_candidate.json
+```
+
+Use the same sample rules as above. One unit adds one Phlex render, one eager path with one request registration, one pending path and poll, and one chunked Rack response. Odd paths use another namespace so a load of n produces n + floor(n/2) links. Calibration also checks output on two units. Timing varies with garbage collection and host load. For a new host, run the same scripts against both trees and use `SAMPLES=15 SCENARIO=delivery ruby benchmarks/pressure.rb --propose 192` on the reference tree first.
+
+The following properties have independent checks.
+
+- Rejoining a fixed HTML byte sequence split at any single byte must give the same injected document and byte length. Captured style extraction must match explicit CSS plus the remaining markup.
+- A render resolves one style value. A cache fill started before a clear may finish the render but cannot publish to the next generation. A repeated key at capacity keeps the distinct key count unchanged.
+- For nesting, every structural brace prefix has at least as many opens as closes and the final counts agree. The short-word oracle repeatedly deletes adjacent pairs. It tests both a plain sheet and one with an import.
+
+### Response memory and lifetime
+
+Run the [response checks](../docs/issues/20261219123306_response-lifetime-and-memory.md) from a checkout. The pressure probe uses the same sampling rules as the other scenarios. One load unit adds 4096 bytes to each response. The four stages use a single string, a split closing tag, a headless fragment and a long script. The fixture shares repeated blocks in memory. Peak RSS includes the process and fixtures.
+
+```bash
+bundle exec rspec spec/style_capsule/{stream_completion,large_response,response_lifecycle,head_injection_middleware}_spec.rb --format progress
+SCENARIO=responses ruby benchmarks/pressure.rb --self-test
+SCENARIO=responses ruby benchmarks/pressure.rb --measure 64
+SAMPLES=9 SCENARIO=responses ruby benchmarks/pressure.rb --gate 512 benchmarks/responses_limits.json
+ruby benchmarks/soak.rb 100
+```
+
+For each successful rewrite, joining all result bytes must equal inserting the style at the same byte boundary in the original document. The length must increase by exactly the inserted byte count. Stream completion must affect only the originating request.
+
+The separate soak uses batches of 10,000 sequential requests, rotating through HTML, a sent stream, a cancelled stream, an excluded response and an application error. It checks pending state after each request, cache capacity and eager registration at checkpoints, then clearing and refilling. After two warmup batches, growth of more than one live heap slot per 100 additional requests fails the check from batch five onward. This is a local regression threshold for a fixed workload. A short run below five batches skips the growth check. Review the process peak separately for native memory.
+
 ## Test Structure
 
 - `spec/style_capsule/` - Module and class specs for the gem's core functionality

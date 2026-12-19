@@ -26,7 +26,7 @@ module StyleCapsule
     end
 
     def self.validate_path_segments!(stripped_path, original_path)
-      if stripped_path.split("/").any? { |segment| segment == ".." }
+      if stripped_path.match?(%r{(?:\A|/)\.\.(?:/|\z)})
         raise ArgumentError, "invalid stylesheet path (parent segments not allowed): #{original_path.inspect}"
       end
 

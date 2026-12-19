@@ -2,6 +2,7 @@ spec/integration/phlex_integration_spec.rb
 spec/integration/view_component_integration_spec.rb
 spec/release_version_check_spec.rb
 spec/style_capsule/asset_path_spec.rb
+spec/style_capsule/cache_lifecycle_spec.rb
 spec/style_capsule/class_registry_spec.rb
 spec/style_capsule/component_builder_spec.rb
 spec/style_capsule/component_spec.rb
@@ -11,10 +12,16 @@ spec/style_capsule/css_processor_spec.rb
 spec/style_capsule/fiber_isolation_spec.rb
 spec/style_capsule/head_injection_middleware_spec.rb
 spec/style_capsule/helper_spec.rb
+spec/style_capsule/inline_cache_properties_spec.rb
 spec/style_capsule/instrumentation_spec.rb
+spec/style_capsule/large_response_spec.rb
 spec/style_capsule/phlex_helper_spec.rb
 spec/style_capsule/railtie_spec.rb
+spec/style_capsule/registry_transitions_spec.rb
+spec/style_capsule/response_lifecycle_spec.rb
+spec/style_capsule/scoping_properties_spec.rb
 spec/style_capsule/standalone_helper_spec.rb
+spec/style_capsule/stream_completion_spec.rb
 spec/style_capsule/stylesheet_registry_fallback_spec.rb
 spec/style_capsule/stylesheet_registry_spec.rb
 spec/style_capsule/stylesheet_registry_standalone_spec.rb

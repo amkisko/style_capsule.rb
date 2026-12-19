@@ -3,6 +3,8 @@
 require "fileutils"
 require "digest/sha1"
 require "tmpdir"
+require "pathname"
+require "tempfile"
 require_relative "instrumentation"
 
 module StyleCapsule
@@ -76,7 +78,7 @@ module StyleCapsule
     DEFAULT_OUTPUT_DIR = "app/assets/builds/capsules"
     # Fallback directory for when default location is read-only (absolute path)
     FALLBACK_OUTPUT_DIR = File.join(Dir.tmpdir, "style_capsule-#{Process.uid}")
-    # Positive cache for resolved asset-relative paths (avoids repeated File.exist? on hot path)
+    # Cache logical path calculations only. A hit never guarantees a file still exists.
     FILE_PATH_CACHE_MAX = 512
 
     class << self
@@ -145,7 +147,7 @@ module StyleCapsule
             file_path: file_path.to_s,
             size: css_content.bytesize
           ) do
-            File.write(file_path, css_content, encoding: "UTF-8")
+            publish(file_path, css_content)
           end
         rescue Errno::EACCES, Errno::EROFS => e
           # Permission denied or read-only filesystem - try fallback directory
@@ -153,7 +155,7 @@ module StyleCapsule
 
           begin
             ensure_fallback_directory
-            File.write(fallback_path, css_content, encoding: "UTF-8")
+            publish(fallback_path, css_content)
             used_fallback = true
             file_path = fallback_path
 
@@ -200,7 +202,7 @@ module StyleCapsule
         # Path should be relative to app/assets
         # Handle case where output directory is not under rails_assets_root (e.g., in tests)
         rel = asset_logical_path(file_path, filename)
-        remember_file_path_hit("#{component_class.name}:#{capsule_id}", rel)
+        remember_file_path_hit(file_path, rel)
         rel
       end
       # rubocop:enable Metrics/AbcSize
@@ -215,7 +217,7 @@ module StyleCapsule
 
         filename = generate_filename(component_class, capsule_id)
         file_path = output_directory.join(filename)
-        File.exist?(file_path)
+        File.file?(file_path)
       end
 
       # Get file path for given component and capsule
@@ -226,19 +228,15 @@ module StyleCapsule
       def file_path_for(component_class:, capsule_id:)
         return nil unless enabled?
 
-        cache_key = "#{component_class.name}:#{capsule_id}"
-        hit = file_path_hit_cache_mutex.synchronize { file_path_hit_cache[cache_key] }
-        return hit if hit
-
         filename = generate_filename(component_class, capsule_id)
         file_path = output_directory.join(filename)
+        return nil unless File.file?(file_path)
 
-        return nil unless File.exist?(file_path)
+        hit = file_path_hit_cache_mutex.synchronize { file_path_hit_cache[file_path] }
+        return hit.dup if hit
 
-        # Return relative path for stylesheet_link_tag
-        # Handle case where output directory is not under rails_assets_root (e.g., in tests)
         rel = asset_logical_path(file_path, filename)
-        remember_file_path_hit(cache_key, rel)
+        remember_file_path_hit(file_path, rel)
         rel
       end
 
@@ -272,7 +270,12 @@ module StyleCapsule
         dir = output_directory
         return unless Dir.exist?(dir)
 
-        Dir.glob(dir.join("*.css")).each { |file| File.delete(file) }
+        Dir.each_child(dir) do |name|
+          next unless name.end_with?(".css")
+
+          file = dir.join(name)
+          file.delete if file.file?
+        end
       end
 
       # Check if file writing is enabled
@@ -290,6 +293,22 @@ module StyleCapsule
 
       private
 
+      def publish(path, css)
+        Tempfile.create([".capsule-", ".tmp"], path.dirname) do |file|
+          file.set_encoding(Encoding::UTF_8)
+          file.write(css)
+          file.chmod(publication_mode(path))
+          file.close
+          File.rename(file.path, path)
+        end
+      end
+
+      def publication_mode(path)
+        File.stat(path).mode & 0o777
+      rescue Errno::ENOENT
+        0o666 & ~File.umask
+      end
+
       def file_path_hit_cache
         @file_path_hit_cache ||= {}
       end
@@ -300,7 +319,7 @@ module StyleCapsule
 
       def remember_file_path_hit(cache_key, relative_path)
         file_path_hit_cache_mutex.synchronize do
-          file_path_hit_cache[cache_key] = relative_path
+          file_path_hit_cache[cache_key] = relative_path.dup.freeze
           while file_path_hit_cache.size > FILE_PATH_CACHE_MAX
             file_path_hit_cache.shift
           end
@@ -344,7 +363,7 @@ module StyleCapsule
       # @return [String] Validated filename
       # @raise [SecurityError] If filename contains path traversal or invalid characters
       def generate_filename(component_class, capsule_id)
-        pattern_result = filename_pattern.call(component_class, capsule_id)
+        pattern_result = (filename_pattern || default_filename_pattern).call(component_class, capsule_id)
         # Ensure .css extension
         filename = pattern_result.end_with?(".css") ? pattern_result : "#{pattern_result}.css"
 

@@ -102,9 +102,10 @@ module StyleCapsule
     # Module that wraps view_template to add scoped wrapper
     module ViewTemplateWrapper
       def view_template
-        if component_styles?
+        styles = resolve_component_styles
+        if styles
           # Render styles first
-          render_capsule_styles
+          render_capsule_styles(styles)
 
           # Get wrapper tag
           tag = self.class.wrapper_tag
@@ -127,19 +128,6 @@ module StyleCapsule
       super if defined?(super)
     end
 
-    # Get the component capsule ID (per-component-type, shared across instances)
-    #
-    # All instances of the same component class share the same capsule ID.
-    # Can be overridden with capsule_id class method for testing.
-    #
-    # @return [String] The capsule ID (e.g., "a1b2c3d4")
-    def component_capsule
-      return @component_capsule if defined?(@component_capsule)
-
-      # Check for custom capsule ID set via class method
-      @component_capsule = self.class.custom_capsule_id || generate_capsule_id
-    end
-
     private
 
     # Render the style capsule <style> tag
@@ -149,9 +137,10 @@ module StyleCapsule
     # Supports both instance method (def component_styles) and class method (def self.component_styles).
     # File caching is only allowed for class method component_styles.
     # rubocop:disable Metrics/AbcSize -- coordinates head vs body rendering, caching, and registry
-    def render_capsule_styles
-      css_content = component_styles_content
-      return if css_content.nil? || css_content.to_s.strip.empty?
+    def render_capsule_styles(styles = resolve_component_styles)
+      return unless styles
+
+      css_content, source = styles
 
       scoped_css = scope_css(css_content)
       capsule_id = component_capsule
@@ -167,7 +156,7 @@ module StyleCapsule
         cache_proc = self.class.inline_cache_proc
 
         # File caching is only allowed for class method component_styles
-        if cache_strategy == :file && !file_caching_allowed?
+        if cache_strategy == :file && source != :class
           warn_file_cache_fallback(self.class)
           cache_strategy = :none
           cache_ttl = nil
@@ -207,41 +196,6 @@ module StyleCapsule
     def head_rendering?
       return true if self.class.head_rendering?
       false
-    end
-
-    # Scope CSS and return scoped CSS with attribute selectors
-    def scope_css(css_content)
-      # Use class-level cache to avoid reprocessing same CSS. Include a fingerprint of the
-      # source CSS so instance methods that return different styles per render stay correct.
-      capsule_id = component_capsule
-      scoping_strategy = self.class.css_scoping_strategy
-      css_fingerprint = Digest::SHA1.hexdigest(css_content.to_s)
-      cache_key = "#{self.class.name}:#{capsule_id}:#{scoping_strategy}:#{css_fingerprint}"
-
-      if self.class.css_cache.key?(cache_key)
-        return self.class.css_cache[cache_key]
-      end
-
-      # Use the configured scoping strategy
-      scoped_css = case scoping_strategy
-      when :nesting
-        CssProcessor.scope_with_nesting(css_content, capsule_id, component_class: self.class)
-      else # :selector_patching (default)
-        CssProcessor.scope_selectors(css_content, capsule_id, component_class: self.class)
-      end
-
-      self.class.store_css_cache(cache_key, scoped_css)
-    end
-
-    # Generate a unique scope ID based on component class name (per-component-type)
-    #
-    # This ensures all instances of the same component class share the same scope ID,
-    # similar to how component-based frameworks scope styles per component type.
-    #
-    # @return [String] The scope ID (e.g., "a1b2c3d4")
-    def generate_capsule_id
-      class_name = self.class.name || self.class.object_id.to_s
-      "a#{Digest::SHA1.hexdigest(class_name)}"[0, 8]
     end
   end
 end

@@ -16,7 +16,7 @@ module StyleCapsule
       # Check if ViewComponent is available
       # This method can be stubbed in tests to test fallback paths
       def view_component_available?
-        !!defined?(ViewComponent::Base)
+        !!defined?(::ViewComponent::Base)
       end
 
       # Find all Phlex components that use StyleCapsule
@@ -57,7 +57,7 @@ module StyleCapsule
         begin
           # Use the registry (Rails-friendly, avoids expensive ObjectSpace scanning)
           ClassRegistry.each do |klass|
-            if klass < ViewComponent::Base && klass.included_modules.include?(StyleCapsule::ViewComponent)
+            if klass < ::ViewComponent::Base && klass.included_modules.include?(StyleCapsule::ViewComponent)
               components << klass
             end
           rescue

@@ -16,6 +16,15 @@ RSpec.describe StyleCapsule::AssetPath do
       }.to raise_error(ArgumentError, /parent segments not allowed/)
     end
 
+    it "recognizes a parent segment in every position and permits dots in names" do
+      %w[.. ../foo foo/.. foo/../bar foo//../bar].each do |path|
+        expect { described_class.validate_logical_path!(path) }.to raise_error(ArgumentError, /parent segments/)
+      end
+      %w[foo..bar ... foo/.../bar ..css].each do |path|
+        expect(described_class.validate_logical_path!(path)).to eq(path)
+      end
+    end
+
     it "rejects leading slash" do
       expect {
         described_class.validate_logical_path!("/stylesheets/foo")

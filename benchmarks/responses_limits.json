@@ -1,0 +1,13 @@
+{
+  "load": 512,
+  "limits": {
+    "single_p95_us": 35,
+    "split_p95_us": 80,
+    "fragment_p95_us": 60,
+    "long_head_p95_us": 300,
+    "wall_ms": 4,
+    "cpu_ms": 4,
+    "allocations": 885,
+    "peak_bytes": 36000000
+  }
+}

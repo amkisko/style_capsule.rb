@@ -60,4 +60,56 @@ RSpec.describe ReleaseVersionCheck do
       end
     end
   end
+
+  describe ".changelog_notes_for" do
+    it "returns the body under the version heading" do
+      Dir.mktmpdir do |dir|
+        path = File.join(dir, "CHANGELOG.md")
+        File.write(path, <<~MD)
+          # CHANGELOG
+
+          ## 2.0.5 (2026-12-19)
+
+          - Fix mixed selector lists
+
+          ## 2.0.4 (2026-11-07)
+
+          - Previous notes
+        MD
+
+        expect(described_class.changelog_notes_for("2.0.5", path: path)).to eq("- Fix mixed selector lists\n")
+      end
+    end
+
+    it "returns nil when the heading has no notes" do
+      Dir.mktmpdir do |dir|
+        path = File.join(dir, "CHANGELOG.md")
+        File.write(path, "# CHANGELOG\n## 2.0.5 (2026-12-19)\n\n## 2.0.4 (2026-11-07)\n- Previous notes\n")
+
+        expect(described_class.changelog_notes_for("2.0.5", path: path)).to be_nil
+      end
+    end
+  end
+
+  describe ".require_changelog_notes!" do
+    it "aborts when the version heading has no notes" do
+      Dir.mktmpdir do |dir|
+        path = File.join(dir, "CHANGELOG.md")
+        File.write(path, "# CHANGELOG\n## 2.0.5 (2026-12-19)\n")
+
+        expect {
+          described_class.require_changelog_notes!(version: "2.0.5", path: path)
+        }.to raise_error(SystemExit)
+      end
+    end
+
+    it "returns notes when the version heading has a body" do
+      Dir.mktmpdir do |dir|
+        path = File.join(dir, "CHANGELOG.md")
+        File.write(path, "# CHANGELOG\n## 2.0.5 (2026-12-19)\n\n- Fix mixed selector lists\n")
+
+        expect(described_class.require_changelog_notes!(version: "2.0.5", path: path)).to eq("- Fix mixed selector lists\n")
+      end
+    end
+  end
 end

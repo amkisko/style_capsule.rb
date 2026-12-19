@@ -1,0 +1,13 @@
+{
+  "load": 192,
+  "limits": {
+    "component_p95_us": 2144,
+    "manifest_p95_us": 915,
+    "pending_p95_us": 1100,
+    "rack_p95_us": 1900,
+    "wall_ms": 40,
+    "cpu_ms": 40,
+    "allocations": 100000,
+    "peak_bytes": 35000000
+  }
+}

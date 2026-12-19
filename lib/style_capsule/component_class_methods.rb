@@ -7,9 +7,25 @@ module StyleCapsule
   module ComponentClassMethods
     MAX_CSS_CACHE_ENTRIES = 256
 
+    # Keep only map operations under this shared lock. Scoping can invoke application callbacks.
+    CACHE_LOCK = Mutex.new
+
     # Class-level cache for scoped CSS per component class
     def css_cache
-      @css_cache ||= {}
+      CACHE_LOCK.synchronize { @css_cache ||= {} }
+    end
+
+    def fetch_css_cache(key)
+      generation = nil
+      cached = CACHE_LOCK.synchronize do
+        generation = @css_cache ||= {}
+        generation[key]
+      end
+      return cached if cached
+
+      scoped_css = yield
+      CACHE_LOCK.synchronize { write_css_cache(generation, key, scoped_css) if generation.equal?(@css_cache) }
+      scoped_css
     end
 
     # Store scoped CSS in the bounded class-level cache
@@ -18,13 +34,15 @@ module StyleCapsule
     # @param scoped_css [String]
     # @return [String] +scoped_css+
     def store_css_cache(cache_key, scoped_css)
-      cache = css_cache
-      order = css_cache_order
-      evict_css_cache_if_full!(cache, order)
-      cache[cache_key] = scoped_css
-      order << cache_key
-      scoped_css
+      CACHE_LOCK.synchronize { write_css_cache(@css_cache ||= {}, cache_key, scoped_css) }
     end
+
+    def write_css_cache(cache, cache_key, scoped_css)
+      cache.shift if cache.size >= MAX_CSS_CACHE_ENTRIES && !cache.key?(cache_key)
+      cache[cache_key] = scoped_css
+    end
+
+    private :write_css_cache
 
     # Clear the CSS cache for this component class
     #
@@ -34,24 +52,8 @@ module StyleCapsule
     # @example
     #   MyComponent.clear_css_cache
     def clear_css_cache
-      @css_cache = {}
-      @css_cache_order = []
+      CACHE_LOCK.synchronize { @css_cache = {} }
     end
-
-    private
-
-    def css_cache_order
-      @css_cache_order ||= []
-    end
-
-    def evict_css_cache_if_full!(cache, order)
-      while order.size >= MAX_CSS_CACHE_ENTRIES
-        old = order.shift
-        cache.delete(old)
-      end
-    end
-
-    public
 
     # Set or get a custom capsule ID for this component class (useful for testing)
     #
@@ -68,8 +70,18 @@ module StyleCapsule
       if capsule_id.nil?
         @custom_capsule_id if defined?(@custom_capsule_id)
       else
-        @custom_capsule_id = capsule_id.to_s
+        @custom_capsule_id = capsule_id.to_s.dup.freeze
       end
+    end
+
+    def default_capsule_id
+      identity = name || object_id.to_s
+      cached = @default_capsule_id
+      return cached.last if cached && cached.first == identity
+
+      id = "a#{Digest::SHA1.hexdigest(identity)[0, 7]}".freeze
+      @default_capsule_id = [-identity, id].freeze
+      id
     end
 
     # Configure stylesheet registry for head rendering

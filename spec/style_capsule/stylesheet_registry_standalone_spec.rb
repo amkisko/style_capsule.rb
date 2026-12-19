@@ -142,9 +142,9 @@ RSpec.describe StyleCapsule::StylesheetRegistry do
           namespace: :default
         )
 
-        cached = described_class.instance_variable_get(:@inline_cache)[cache_key]
-        expect(cached).not_to be_nil
-        expect(cached[:expires_at]).to be_a(Time)
+        cached = described_class.cached_inline(cache_key, cache_strategy: :proc, cache_proc: cache_proc,
+          css_content: ".test { color: red; }", capsule_id: "abc", namespace: :default)
+        expect(cached).to eq(".test { color: red; }")
       end
     end
 

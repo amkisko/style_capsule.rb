@@ -1,5 +1,18 @@
 # CHANGELOG
 
+## 2.0.5 (2026-12-19)
+
+- Fix mixed selector lists so each top-level branch is scoped on its own; an existing `[data-capsule]` marker no longer leaves sibling selectors global
+- Fix selector patching after `@layer` and other statement at-rules so later rules stay inside the capsule
+- Keep quoted commas, escapes, and functional selectors such as `[title="a,b"]` and `:is(.a, .b)` intact while patching
+- Preserve quoted CSS when comments are stripped
+- Reject CSS that exceeds the size limit even when the content is blank whitespace
+- Reject transformed CSS when comment removal would form a `</style>` closer
+- Honor Proc cache keys, admission, and stored deadlines for inline head CSS; a false admission skips lookup and storage
+- Expire time-cached inline CSS at the stored deadline, including when a later read omits the TTL
+- Fix standalone cached renders that raised `NameError` before ActiveSupport was loaded
+- Keep request stylesheet registrations that arrive or replace a path while head tags are rendering
+
 ## 2.0.4 (2026-11-07)
 
 - Experimental: add `StyleCapsule.isolation_level = :fiber` so request-scoped stylesheet registry state and the helper scope cache isolate per Fiber (`:thread` remains default)

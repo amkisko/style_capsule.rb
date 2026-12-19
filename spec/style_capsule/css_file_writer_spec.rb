@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "tmpdir"
+require "open3"
 
 RSpec.describe StyleCapsule::CssFileWriter do
   let(:test_output_dir) { Pathname.new(Dir.mktmpdir) }
@@ -24,6 +25,83 @@ RSpec.describe StyleCapsule::CssFileWriter do
   after do
     described_class.clear_files
     FileUtils.rm_rf(test_output_dir) if Dir.exist?(test_output_dir)
+  end
+
+  describe "publication" do
+    let(:path) { test_output_dir.join("capsule-abc123.css") }
+    let(:key) { {component_class: component_class, capsule_id: capsule_id} }
+
+    it "can check the default path without Rails or prior configuration" do
+      script = 'p StyleCapsule::CssFileWriter.file_exists?(component_class: String, capsule_id: "card")'
+      output, status = Open3.capture2e(RbConfig.ruby, "-I#{File.expand_path("../../lib", __dir__)}",
+        "-rstyle_capsule/css_file_writer", "-e", script, chdir: test_output_dir.to_s)
+      expect(status.success?).to be(true), output
+      expect(output.strip).to eq("false")
+    end
+
+    it "repairs an externally deleted file on the next registration" do
+      described_class.write_css(**key, css_content: css_content)
+      path.delete
+      registry = StyleCapsule::StylesheetRegistry
+      registry.register_inline(css_content, **key, cache_strategy: :file)
+      expect(registry.render_head_stylesheets).to include("capsule-abc123")
+      expect(path.read).to eq(css_content)
+    ensure
+      registry.clear
+    end
+
+    it "does not reuse edits to a returned logical path" do
+      original = described_class.write_css(**key, css_content: css_content)
+      original.replace("edited")
+      described_class.file_path_for(**key).replace("edited-again")
+      expect(described_class.file_path_for(**key)).to eq("capsule-abc123")
+    end
+
+    it "resolves the current filename even after a successful write" do
+      described_class.write_css(**key, css_content: css_content)
+      described_class.filename_pattern = ->(*) { "new.css" }
+      expect(described_class.file_path_for(**key)).to be_nil
+    end
+
+    it "never serves a directory as a stylesheet" do
+      path.mkdir
+      expect(described_class.file_exists?(**key)).to be(false)
+      expect(described_class.file_path_for(**key)).to be_nil
+    ensure
+      path.rmdir
+    end
+
+    it "leaves open readers on the previous complete stylesheet" do
+      path.write(css_content)
+      path.chmod(0o600)
+      path.open do |reader|
+        described_class.write_css(**key, css_content: ".new{}")
+        expect(reader.read).to eq(css_content)
+      end
+      expect(path.read).to eq(".new{}")
+      expect(path.stat.mode & 0o777).to eq(0o600)
+    end
+
+    it "keeps the previous file and cleans up staging after a failed rename" do
+      path.write(css_content)
+      allow(File).to receive(:rename).and_raise(Errno::ENOSPC)
+      expect(described_class.write_css(**key, css_content: ".new{}")).to be_nil
+      expect(path.read).to eq(css_content)
+      expect(test_output_dir.children).to eq([path])
+    end
+
+    it "only clears CSS in the literal configured directory" do
+      chosen = test_output_dir.join("build[1]")
+      sibling = test_output_dir.join("build1")
+      [chosen, sibling].each do |dir|
+        dir.mkdir
+        dir.join("card.css").write(css_content)
+      end
+      described_class.configure(output_dir: chosen)
+      described_class.clear_files
+      expect(sibling.join("card.css")).to exist
+      expect(chosen.children).to be_empty
+    end
   end
 
   describe ".configure" do
