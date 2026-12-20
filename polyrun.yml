@@ -10,3 +10,36 @@ coverage:
 partition:
   paths_build:
     all_glob: spec/**/*_spec.rb
+
+source_roots: [lib]
+staging:
+  exclude: [vendor, node_modules, tmp, log, pkg, benchmarks, examples, docs, usr, gemfiles, app, "*.gem"]
+
+suites:
+  properties:
+    quality:
+      property:
+        enabled: true
+        files:
+          - spec/properties/scoping.rb
+          - spec/properties/registry.rb
+        cases: 100
+    mutation:
+      enabled: true
+      command: [bundle, exec, polyrun, --suite, properties, property, run, --id, selector_lists, --seed, "42"]
+      subjects:
+        - StyleCapsule::CssProcessor.patch_selectors
+        - StyleCapsule::CssScanner.each_part
+      operators: [operator]
+      workers: 2
+  cache:
+    mutation:
+      enabled: true
+      command: [bundle, exec, rspec, spec/style_capsule/inline_cache_properties_spec.rb]
+      subjects:
+        - StyleCapsule::StylesheetRegistry.read_inline
+        - StyleCapsule::StylesheetRegistry.clear_inline_cache
+        - StyleCapsule::StylesheetRegistry.proc_policy
+        - StyleCapsule::StylesheetRegistry.time_deadline
+      operators: [operator]
+      workers: 2

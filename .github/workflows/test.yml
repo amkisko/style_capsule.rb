@@ -20,6 +20,14 @@ jobs:
       - name: Run lint
         run: make lint
 
+      - name: Check CSS properties and registry invariants
+        run: make properties
+
+      - name: Check CSS and cache mutations
+        env:
+          BUNDLE_PATH: ${{ github.workspace }}/vendor/bundle
+        run: make mutate
+
   test:
     runs-on: ubuntu-latest
     
@@ -59,7 +67,11 @@ jobs:
         with:
           ruby-version: "3.4"
           bundler-cache: true
-      - run: POLYRUN_COVERAGE=1 bundle exec polyrun parallel-rspec --workers 5 --merge-failures
+      - name: Collect line and branch coverage
+        env:
+          POLYRUN_COVERAGE: "1"
+          POLYRUN_COVERAGE_BRANCHES: "1"
+        run: bundle exec polyrun parallel-rspec --workers 5 --merge-failures
       - name: Report coverage for Sonar/Codecov
         run: >
           bundle exec polyrun report-coverage

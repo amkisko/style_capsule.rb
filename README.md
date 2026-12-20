@@ -492,8 +492,11 @@ For setup examples, API notes, and the relationship between `style_capsule` and 
 bundle install
 bundle exec appraisal install
 
-# Run tests
-bundle exec polyrun parallel-rspec --workers 5 --merge-failures
+# Run lint, generated properties, registry invariants and RSpec
+make test
+
+# Test the CSS and cache checks against isolated mutations
+make mutate
 
 # Run tests for all Rails versions
 bundle exec appraisal rails72 polyrun parallel-rspec --workers 5 --merge-failures
@@ -502,6 +505,8 @@ bundle exec appraisal rails8ruby34 polyrun parallel-rspec --workers 5 --merge-fa
 # Linting
 bundle exec standardrb --fix
 ```
+
+See the [testing guide](spec/README.md#generated-cases-and-invariants) for replay and shrinking.
 
 ## Contributing
 

@@ -21,7 +21,7 @@ DEBUG=1 bundle exec rspec spec/style_capsule/css_processor_spec.rb:10
 DEBUG=1 DEVLOG_ENABLED=1 DEVLOG=1 LOGLOC=1 bundle exec rspec
 ```
 
-A focused file or line stays on `bundle exec rspec`. Coverage is Polyrun (`POLYRUN_COVERAGE=1`); `polyrun report-coverage` writes the merged report.
+A focused file or line stays on `bundle exec rspec`. Set `POLYRUN_COVERAGE=1` for line coverage and `POLYRUN_COVERAGE_BRANCHES=1` to include branches as in CI. Inspect branch counts in `coverage/merged.json`. The Cobertura export reports line coverage only.
 
 ## Executable properties
 
@@ -30,6 +30,30 @@ The [property definitions](../docs/plans/20261219114149_executable-properties.md
 ```bash
 bundle exec rspec spec/style_capsule/{scoping_properties,inline_cache_properties,registry_transitions}_spec.rb spec/integration --format progress
 ```
+
+### Generated cases and invariants
+
+`make test` includes `make properties`. CI runs the same Polyrun checks in the quality job. Running RSpec alone covers the exhaustive short cases. The separate `properties` suite uses seed 42 and 100 generated cases per check.
+
+- `selector_lists` combines existing scopes, quoted and escaped commas, nested selectors and multibyte names. It checks the complete stylesheet around keyframes and repeats the rewrite to check idempotence. An explicit example exercises the 100-character capsule ID limit.
+- `registry` compares 25 operations per case with an ordered set of paths per namespace. Each transition checks file order and pending state. Rendering must return the predicted links and consume only that namespace. Rejected paths must leave the observed state unchanged.
+
+Use the failure report's ID, seed and zero-based index to replay a case. Use `--example-index` for an explicit example. Keep the original step count for a state machine. Run shrinking on the selector property alone.
+
+```bash
+make properties
+bundle exec polyrun --suite properties property run --id selector_lists --seed 91 --cases 500 --shrink
+bundle exec polyrun --suite properties property replay --id selector_lists --seed 42 --example-index 0
+bundle exec polyrun --suite properties property replay --id registry --seed 42 --index 0 --steps 25
+```
+
+### Mutation checks
+
+Run `make mutate` to reproduce the CI quality job's mutation checks. Polyrun runs a clean baseline and changes one operator at a time in isolated copies. The subjects in `polyrun.yml` limit the checks to CSS scanning and scoping against `selector_lists`, and inline cache deadlines and invalidation against the focused RSpec file.
+
+Inspect `tmp/mutation-properties.json` and `tmp/mutation-cache.json` for each replacement and result. For a surviving mutation, check whether it changes public behavior and add a failing example if it does. Resolve incomplete runs before interpreting the results.
+
+### Browser comparison
 
 For the optional browser comparison, set `BROWSER` to a headless Chromium executable (default `chromium`). Run `bundle exec ruby usr/scripts/check_scoping.rb` from the checkout. The command compares computed outlines against hand-scoped rules on one local page. It fails on a missing report or any mismatch.
 
